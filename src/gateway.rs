@@ -31,10 +31,7 @@ impl Gateway {
         broadcast: &Broadcast,
         init: serde_json::Value,
     ) -> Result<Self> {
-        let port = broadcast
-            .port("MDPT")?
-            .checked_add(1)
-            .context("Invalid bridge port")?;
+        let port = broadcast.bridge_port()?;
         let mut request =
             format!("wss://bridge.sooplive.com:{port}/Websocket/{bjid}").into_client_request()?;
         let headers = request.headers_mut();
@@ -65,16 +62,13 @@ impl Gateway {
             };
             match message.context("SOOP control bridge closed")?? {
                 Message::Text(text) => return Ok(Event::Text(text)),
-                // Ping 응답은 tungstenite 자동 처리
-                Message::Ping(_) | Message::Pong(_) => {}
+                // Ping 응답은 tungstenite 자동 처리, 바이너리는 JS 브리지 클라이언트처럼 무시
+                Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {}
                 Message::Close(frame) => {
                     bail!(
                         "SOOP control bridge closed: {:?}",
                         frame.map(|frame| frame.code)
                     )
-                }
-                Message::Binary(data) => {
-                    bail!("Unexpected binary control frame: {} bytes", data.len())
                 }
                 Message::Frame(_) => bail!("Unexpected SOOP control frame"),
             }

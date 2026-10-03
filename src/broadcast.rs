@@ -78,11 +78,20 @@ impl Broadcast {
         })
     }
 
-    pub fn port(&self, field: &str) -> Result<u16> {
-        self.channel[field]
-            .as_str()
-            .with_context(|| format!("{field} port missing"))?
-            .parse()
-            .with_context(|| format!("Invalid {field} port"))
+    /// LivePlayer.js와 동일: MDIP가 있으면 10040, 없으면 MDPT(기본 4576), wss는 +1
+    pub fn bridge_port(&self) -> Result<u16> {
+        let field = |name: &str| {
+            self.channel[name]
+                .as_str()
+                .filter(|value| !value.is_empty())
+        };
+        let port: u16 = if field("MDIP").is_some() {
+            10040
+        } else if let Some(port) = field("MDPT") {
+            port.parse().context("Invalid MDPT port")?
+        } else {
+            4576
+        };
+        port.checked_add(1).context("Invalid bridge port")
     }
 }

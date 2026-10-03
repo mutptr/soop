@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
 
 pub const MAX_BODY: usize = 10 * 1024 * 1024;
@@ -6,35 +6,42 @@ pub const MAX_BODY: usize = 10 * 1024 * 1024;
 #[derive(Clone, Copy)]
 pub struct Quality {
     pub id: u32,
-    pub stream: &'static str,
     pub center: &'static str,
+    stream: &'static str,
+    key_type: &'static str,
     mask: u32,
 }
 
 impl Quality {
     pub const ORIGINAL: Self = Self {
         id: 2,
-        stream: "original",
         center: "ori",
+        stream: "original",
+        key_type: "app",
         mask: 1,
     };
 
-    pub fn from_id(id: u32) -> Result<Self> {
-        let (stream, center, mask) = match id {
-            1 => ("hd", "high", 2),
-            2 => return Ok(Self::ORIGINAL),
-            3 => ("hd", "normal", 4),
-            4 => ("sd", "low", 8),
-            10 => ("hd4k", "high_4000", 16),
-            11 => ("hd8k", "high_8000", 32),
-            _ => bail!("Unsupported stream quality {id}"),
+    pub fn from_id(id: u32) -> Option<Self> {
+        let (center, stream, key_type, mask) = match id {
+            1 => ("high", "hd", "app", 2),
+            2 => return Some(Self::ORIGINAL),
+            3 => ("normal", "hd", "multi", 4),
+            4 => ("low", "sd", "app", 8),
+            10 => ("high_4000", "hd4k", "app", 16),
+            11 => ("high_8000", "hd8k", "app", 32),
+            _ => return None,
         };
-        Ok(Self {
+        Some(Self {
             id,
-            stream,
             center,
+            stream,
+            key_type,
             mask,
         })
+    }
+
+    pub fn stream_key(&self, bno: u32) -> String {
+        format!("{bno}-{}-{}-live", self.key_type, self.stream)
     }
 }
 
@@ -102,10 +109,7 @@ pub fn start(key: &str) -> Bytes {
 
 pub fn keep_alive(key: &str) -> Bytes {
     let mut body = [0_u8; 256];
-    let (units, _) = body.as_chunks_mut::<2>();
-    for (unit, bytes) in key.encode_utf16().zip(units) {
-        *bytes = unit.to_le_bytes();
-    }
+    body[..key.len()].copy_from_slice(key.as_bytes());
     encode(40003, &body)
 }
 
@@ -116,13 +120,13 @@ pub fn codec(joined: &[u8]) -> Result<u16> {
         "ISS join rejected: {}",
         u32_at(joined, 0)
     );
-    match u32_at(joined, 1576) {
-        1 => Ok(1),
-        6 => Ok(301),
-        7 => Ok(201),
-        8 => Ok(101),
-        other => bail!("Unsupported ISS video codec: {other}"),
-    }
+    // 공식 클라이언트는 알 수 없는 코덱을 버전 1로 취급
+    Ok(match u32_at(joined, 1576) {
+        6 => 301,
+        7 => 201,
+        8 => 101,
+        _ => 1,
+    })
 }
 
 pub fn live_cache(body: &[u8], video_version: u16) -> Result<Bytes> {
@@ -131,10 +135,6 @@ pub fn live_cache(body: &[u8], video_version: u16) -> Result<Bytes> {
     ensure!(
         size <= MAX_BODY - 77 && body.len() >= 40 + size,
         "Invalid ISS media length"
-    );
-    ensure!(
-        matches!(body[4], b'I' | b'P' | b'A'),
-        "Unknown ISS frame type"
     );
     let mut header = [0_u8; 77];
     header[..8].copy_from_slice(&(-1_i64).to_le_bytes());
@@ -204,5 +204,22 @@ mod tests {
         truncated[36..40].copy_from_slice(&1_u32.to_le_bytes());
         assert!(live_cache(&truncated, 1).is_err());
         assert!(codec(&[0; 2655]).is_err());
+    }
+
+    #[test]
+    fn stream_keys_match_the_official_client() {
+        let key = |id| Quality::from_id(id).unwrap().stream_key(7);
+        assert_eq!(key(2), "7-app-original-live");
+        assert_eq!(key(3), "7-multi-hd-live");
+        assert_eq!(key(10), "7-app-hd4k-live");
+    }
+
+    #[test]
+    fn keep_alive_carries_the_ascii_stream_key() {
+        let packet = keep_alive("7-app-original-live");
+        let body = &packet[16..];
+        assert_eq!(body.len(), 256);
+        assert_eq!(&body[..19], b"7-app-original-live");
+        assert!(body[19..].iter().all(|&byte| byte == 0));
     }
 }

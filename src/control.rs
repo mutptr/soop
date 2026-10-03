@@ -1,6 +1,7 @@
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write;
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Deserialize)]
@@ -81,7 +82,7 @@ pub fn native_reply(mut message: Value) -> Option<Value> {
             );
             5
         }
-        "SETCHINFOEX" | "SETCHINFO" => {
+        "SETCHINFOEX" => {
             rename(
                 &mut data,
                 &[
@@ -125,15 +126,22 @@ pub fn native_reply(mut message: Value) -> Option<Value> {
         "GETADVLINK" => {
             rename(
                 &mut data,
-                &[("iAdvLinkCnt", "CNT"), ("pAdvLinkDat", "AVDDATA")],
+                &[("iAdvLinkCnt", "CNT"), ("pAdvLinkDat", "ADVDATA")],
             );
             9
         }
         "GETBJADCON" => {
-            rename(
-                &mut data,
-                &[("iBJAdConData", "DATA"), ("pBJAdConData", "DATA")],
-            );
+            rename(&mut data, &[("iBJAdConData", "LEN")]);
+            // 에이전트 JS가 decodeURIComponent 후 파싱
+            if let Some(object) = data.as_object_mut()
+                && let Some(content) = object.remove("pBJAdConData")
+            {
+                let content = match content {
+                    Value::String(content) => content,
+                    other => other.to_string(),
+                };
+                object.insert("DATA".to_owned(), percent_encode(&content).into());
+            }
             19
         }
         "BCONT_STATE" => {
@@ -156,19 +164,37 @@ pub fn native_reply(mut message: Value) -> Option<Value> {
         }
         "GATEERROR" => 39,
         "CENTERERROR" => 4,
-        other => {
-            let number: u32 = other.parse().ok()?;
-            if let Some(bypass) = data["bypass"].as_str() {
-                data = serde_json::from_str(bypass.trim_end_matches('\0')).ok()?;
+        other => match other.parse::<u32>() {
+            Ok(number @ (101 | 102 | 111 | 114 | 115)) => {
+                if let Some(bypass) = data["bypass"].as_str() {
+                    let bypass = bypass.replace('\0', "");
+                    // 에이전트 JS가 111만 문자열 DATA를 JSON.parse
+                    data = if number == 111 {
+                        bypass.into()
+                    } else {
+                        serde_json::from_str(&bypass).ok()?
+                    };
+                }
+                if number == 101 { 48 } else { number }
             }
-            match number {
-                101 => 48,
-                102 | 111 | 114 | 115 => number,
-                _ => return None,
-            }
-        }
+            // 에이전트 JS는 오류 응답의 SVC와 무관하게 입장 요청을 거부
+            _ if result < 0 => 4,
+            _ => return None,
+        },
     };
     Some(reply(number, result, data))
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .fold(String::with_capacity(text.len()), |mut encoded, byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                encoded.push(char::from(byte));
+            } else {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+            encoded
+        })
 }
 
 #[cfg(test)]
@@ -182,5 +208,34 @@ mod tests {
         }
         let login = native_reply(json!({"SVC":"FLASH_LOGIN","RESULT":0})).unwrap();
         assert_eq!(login, json!({"SVC":41,"RESULT":0,"DATA":null}));
+    }
+
+    #[test]
+    fn bypass_extension_data_stays_a_json_string_for_the_agent() {
+        let bypass = "{\"a\":1}\0\0";
+        let extension = native_reply(json!({"SVC":"111","RESULT":0,"DATA":{"bypass":bypass}}));
+        assert_eq!(extension.unwrap()["DATA"], "{\"a\":1}");
+        let notice = native_reply(json!({"SVC":"102","RESULT":0,"DATA":{"bypass":bypass}}));
+        assert_eq!(notice.unwrap()["DATA"], json!({"a":1}));
+    }
+
+    #[test]
+    fn bj_ad_content_is_percent_encoded_for_decode_uri_component() {
+        let reply = native_reply(json!({
+            "SVC":"GETBJADCON","RESULT":0,
+            "DATA":{"iBJAdConData":9,"pBJAdConData":"{\"u\":\"50%\"}"},
+        }))
+        .unwrap();
+        assert_eq!(
+            reply["DATA"],
+            json!({"LEN":9,"DATA":"%7B%22u%22%3A%2250%25%22%7D"})
+        );
+    }
+
+    #[test]
+    fn unmapped_bridge_errors_reject_the_pending_join() {
+        let error = native_reply(json!({"SVC":"CONNECTCENTER","RESULT":-1,"DATA":{}}));
+        assert_eq!(error.unwrap()["SVC"], 4);
+        assert!(native_reply(json!({"SVC":"CONNECTCENTER","RESULT":0})).is_none());
     }
 }

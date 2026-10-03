@@ -148,11 +148,6 @@ async fn agent(
         .on_upgrade(move |mut socket| async move {
             if let Err(error) = session::run(&app.client, &mut socket, &bjid).await {
                 error!(%error, "Agent connection ended");
-                let _ = send(
-                    &mut socket,
-                    reply(4, -39999, json!({"MSG":error.to_string()})),
-                )
-                .await;
             }
             close(&mut socket).await;
         })

@@ -54,7 +54,7 @@ impl Iss {
         quality: Quality,
         buffer_ms: u32,
     ) -> Result<Self> {
-        let key = format!("{bno}-common-{}-live", quality.stream);
+        let key = quality.stream_key(bno);
         let assignment: Assignment = client
             .get("https://livestream-manager.sooplive.com/broad_stream_assign.html")
             .query(&[("broad_no", key.as_str()), ("return_type", "afreeca")])
