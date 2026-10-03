@@ -41,9 +41,18 @@ struct App {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "soop=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                let directives = if cfg!(debug_assertions) {
+                    concat!("info,", env!("CARGO_CRATE_NAME"), "=debug")
+                } else {
+                    "info"
+                };
+                tracing_subscriber::EnvFilter::new(directives)
+            }),
         )
+        .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
+            "%Y-%m-%d %H:%M:%S".to_owned(),
+        ))
         .init();
     // 다른 PC에서 포트 매핑해 쓸 때는 고정 Agent 포트 지정, 기본은 임의 포트
     let addresses: [IpAddr; 2] = [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into()];
