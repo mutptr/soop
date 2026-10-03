@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -11,37 +11,23 @@ pub struct Command {
     pub data: Value,
 }
 
-pub fn quality(id: u32) -> Result<(&'static str, &'static str)> {
-    match id {
-        1 => Ok(("hd", "high")),
-        2 => Ok(("original", "ori")),
-        3 => Ok(("hd", "normal")),
-        4 => Ok(("sd", "low")),
-        10 => Ok(("hd4k", "high_4000")),
-        11 => Ok(("hd8k", "high_8000")),
-        _ => bail!("Unsupported stream quality {id}"),
-    }
-}
-
 pub fn reply(svc: impl Into<Value>, result: i64, data: Value) -> Value {
     json!({"SVC":svc.into(),"RESULT":result,"DATA":data})
 }
 
-pub fn bridge_packet(svc: impl Into<Value>, data: Value) -> Result<Message> {
-    let svc = svc.into();
-    if let Some(number) = svc.as_u64() {
-        let number = u32::try_from(number)?;
-        let mut packet = vec![0; 24];
-        serde_json::to_writer(&mut packet, &data)?;
-        let length = u32::try_from(packet.len() - 20)?;
-        packet[..4].copy_from_slice(&number.to_le_bytes());
-        packet[8..12].copy_from_slice(&length.to_le_bytes());
-        packet[16..20].copy_from_slice(&(number ^ length).to_le_bytes());
-        packet[20..24].copy_from_slice(&(length - 4).to_le_bytes());
-        Ok(Message::Binary(packet.into()))
-    } else {
-        Ok(Message::Text(reply(svc, 0, data).to_string().into()))
-    }
+pub fn bridge_text(svc: &str, data: Value) -> Message {
+    Message::Text(reply(svc, 0, data).to_string().into())
+}
+
+pub fn bridge_binary(svc: u32, data: &Value) -> Result<Message> {
+    let mut packet = vec![0; 24];
+    serde_json::to_writer(&mut packet, data)?;
+    let length = u32::try_from(packet.len() - 20)?;
+    packet[..4].copy_from_slice(&svc.to_le_bytes());
+    packet[8..12].copy_from_slice(&length.to_le_bytes());
+    packet[16..20].copy_from_slice(&(svc ^ length).to_le_bytes());
+    packet[20..24].copy_from_slice(&(length - 4).to_le_bytes());
+    Ok(Message::Binary(packet.into()))
 }
 
 fn rename(data: &mut Value, fields: &[(&str, &str)]) {
@@ -55,9 +41,10 @@ fn rename(data: &mut Value, fields: &[(&str, &str)]) {
 }
 
 pub fn native_reply(mut message: Value) -> Option<Value> {
-    let service = message["SVC"].take();
-    let result = message["RESULT"].as_i64()?;
-    let mut data = message["DATA"].take();
+    let message = message.as_object_mut()?;
+    let service = message.remove("SVC")?;
+    let result = message.get("RESULT")?.as_i64()?;
+    let mut data = message.remove("DATA").unwrap_or_default();
     let number = match service.as_str()? {
         "FLASH_LOGIN" => 41,
         "CERTTICKETEX" => 39,
@@ -182,4 +169,18 @@ pub fn native_reply(mut message: Value) -> Option<Value> {
         }
     };
     Some(reply(number, result, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_object_bridge_messages_are_ignored_without_panicking() {
+        for message in [json!([]), json!(false), json!("error"), json!(1)] {
+            assert!(native_reply(message).is_none());
+        }
+        let login = native_reply(json!({"SVC":"FLASH_LOGIN","RESULT":0})).unwrap();
+        assert_eq!(login, json!({"SVC":41,"RESULT":0,"DATA":null}));
+    }
 }

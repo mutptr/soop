@@ -3,6 +3,41 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 pub const MAX_BODY: usize = 10 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub struct Quality {
+    pub id: u32,
+    pub stream: &'static str,
+    pub center: &'static str,
+    mask: u32,
+}
+
+impl Quality {
+    pub const ORIGINAL: Self = Self {
+        id: 2,
+        stream: "original",
+        center: "ori",
+        mask: 1,
+    };
+
+    pub fn from_id(id: u32) -> Result<Self> {
+        let (stream, center, mask) = match id {
+            1 => ("hd", "high", 2),
+            2 => return Ok(Self::ORIGINAL),
+            3 => ("hd", "normal", 4),
+            4 => ("sd", "low", 8),
+            10 => ("hd4k", "high_4000", 16),
+            11 => ("hd8k", "high_8000", 32),
+            _ => bail!("Unsupported stream quality {id}"),
+        };
+        Ok(Self {
+            id,
+            stream,
+            center,
+            mask,
+        })
+    }
+}
+
 pub struct Packet {
     pub service: u32,
     pub body: Bytes,
@@ -49,21 +84,12 @@ pub fn encode(service: u32, body: &[u8]) -> Bytes {
     packet.freeze()
 }
 
-pub fn join(key: &str, quality: u32, buffer_ms: u32) -> Bytes {
+pub fn join(key: &str, quality: Quality, buffer_ms: u32) -> Bytes {
     let mut body = [0_u8; 2584];
     body[..key.len()].copy_from_slice(key.as_bytes());
     body[256..260].copy_from_slice(&1_u32.to_le_bytes());
     body[260..264].copy_from_slice(b"Mac\0");
-    let mask: u32 = match quality {
-        1 => 2,
-        2 => 1,
-        3 => 4,
-        4 => 8,
-        10 => 16,
-        11 => 32,
-        _ => unreachable!(),
-    };
-    body[2568..2572].copy_from_slice(&mask.to_le_bytes());
+    body[2568..2572].copy_from_slice(&quality.mask.to_le_bytes());
     body[2580..2584].copy_from_slice(&buffer_ms.to_le_bytes());
     encode(40011, &body)
 }
@@ -76,8 +102,9 @@ pub fn start(key: &str) -> Bytes {
 
 pub fn keep_alive(key: &str) -> Bytes {
     let mut body = [0_u8; 256];
-    for (unit, bytes) in key.encode_utf16().zip(body.chunks_exact_mut(2)) {
-        bytes.copy_from_slice(&unit.to_le_bytes());
+    let (units, _) = body.as_chunks_mut::<2>();
+    for (unit, bytes) in key.encode_utf16().zip(units) {
+        *bytes = unit.to_le_bytes();
     }
     encode(40003, &body)
 }
