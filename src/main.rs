@@ -18,10 +18,14 @@ use axum::{
     serve::ListenerExt,
 };
 use control::{Command, reply};
+use futures_util::future::try_join_all;
 use reqwest::Client;
 use serde_json::json;
 use session::{close, send};
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
@@ -41,13 +45,35 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "soop=info".into()),
         )
         .init();
-    let package_v4 = TcpListener::bind("127.0.0.1:21201")
-        .await
-        .context("Port 21201 is occupied; close the official SOOP Client first")?;
-    let package_v6 = TcpListener::bind("[::1]:21201").await?;
-    let agent_v4 = TcpListener::bind("127.0.0.1:0").await?;
-    let agent_port = agent_v4.local_addr()?.port();
-    let agent_v6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, agent_port)).await?;
+    // 다른 PC에서 포트 매핑해 쓸 때는 LAN 주소와 고정 Agent 포트 지정, 기본은 loopback·임의 포트
+    let addresses: Vec<IpAddr> = match std::env::var("SOOP_LISTEN") {
+        Ok(list) => list
+            .split(',')
+            .map(|address| {
+                address
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Invalid SOOP_LISTEN address {address}"))
+            })
+            .collect::<Result<_>>()?,
+        Err(_) => vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()],
+    };
+    let mut agent_port = match std::env::var("SOOP_AGENT_PORT") {
+        Ok(port) => port.parse().context("Invalid SOOP_AGENT_PORT")?,
+        Err(_) => 0,
+    };
+    let mut package_listeners = Vec::with_capacity(addresses.len());
+    let mut agent_listeners = Vec::with_capacity(addresses.len());
+    for &address in &addresses {
+        package_listeners.push(TcpListener::bind((address, 21201)).await.with_context(|| {
+            format!("Port 21201 on {address} is occupied; close the official SOOP Client first")
+        })?);
+        let agent = TcpListener::bind((address, agent_port))
+            .await
+            .with_context(|| format!("Agent port {agent_port} on {address} is occupied"))?;
+        agent_port = agent.local_addr()?.port();
+        agent_listeners.push(agent);
+    }
     let app = App {
         client: Client::builder().timeout(Duration::from_secs(10)).build()?,
         agent_port,
@@ -58,13 +84,18 @@ async fn main() -> Result<()> {
     let agent = Router::new()
         .route("/Websocket/{bjid}", get(agent))
         .with_state(app);
-    info!(agent_port, "SOOP video receiver ready");
-    tokio::try_join!(
-        serve(package_v4, package.clone()),
-        serve(package_v6, package),
-        serve(agent_v4, agent.clone()),
-        serve(agent_v6, agent),
-    )?;
+    info!(?addresses, agent_port, "SOOP video receiver ready");
+    try_join_all(
+        package_listeners
+            .into_iter()
+            .map(|listener| serve(listener, package.clone()))
+            .chain(
+                agent_listeners
+                    .into_iter()
+                    .map(|listener| serve(listener, agent.clone())),
+            ),
+    )
+    .await?;
     Ok(())
 }
 
