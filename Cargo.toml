@@ -2,7 +2,6 @@
 name = "soop"
 version = "0.1.0"
 edition = "2024"
-description = "Native-compatible SOOP video receiver without P2P or browser patches"
 
 [dependencies]
 anyhow = "1.0.104"

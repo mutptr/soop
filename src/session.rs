@@ -304,10 +304,7 @@ impl Session<'_> {
                     stream.start().await?;
                     send(socket, reply(18, 0, json!({"QUALITY":stream.quality.id}))).await?;
                 }
-                info!(
-                    quality = stream.quality.id,
-                    "ISS joined; forwarding video without peer traffic"
-                );
+                info!(quality = stream.quality.id, "ISS joined");
             }
             40007 => {
                 let codec = stream.codec.context("ISS media arrived before join")?;

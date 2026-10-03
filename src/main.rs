@@ -58,10 +58,7 @@ async fn main() -> Result<()> {
     let agent = Router::new()
         .route("/Websocket/{bjid}", get(agent))
         .with_state(app);
-    info!(
-        agent_port,
-        "SOOP video receiver ready; package localhost:21201; no JS patch or P2P"
-    );
+    info!(agent_port, "SOOP video receiver ready");
     tokio::try_join!(
         serve(package_v4, package.clone()),
         serve(package_v6, package),

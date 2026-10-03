@@ -69,7 +69,7 @@ impl Iss {
         let mut tcp = timeout(Duration::from_secs(10), TcpStream::connect(address)).await??;
         tcp.set_nodelay(true)?;
         write(&mut tcp, &protocol::join(&key, quality, buffer_ms)).await?;
-        info!(bno, quality = quality.id, buffer_ms, %address, "Connecting directly to ISS");
+        info!(bno, quality = quality.id, buffer_ms, %address, "Connecting to ISS");
         let now = Instant::now();
         let mut keep_alive_timer = interval_at(now + KEEP_ALIVE, KEEP_ALIVE);
         keep_alive_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
