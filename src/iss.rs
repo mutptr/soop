@@ -166,10 +166,11 @@ async fn write(tcp: &mut TcpStream, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
 
     async fn pair() -> (Iss, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (iss, server) = tokio::join!(
             Iss::open(address, "k".into(), Quality::ORIGINAL, 2000, 0),
