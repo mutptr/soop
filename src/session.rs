@@ -6,13 +6,13 @@ use crate::{
     iss::{self, Iss},
     protocol::{self, Quality},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::extract::ws::{Message, WebSocket};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{fmt, future::pending};
 use tokio::time::timeout;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// 공식 에이전트처럼 로그만 남기고 세션 유지
 #[derive(Debug)]
@@ -91,11 +91,23 @@ async fn next_gateway(gateway: &mut Option<Gateway>) -> Result<gateway::Event> {
     }
 }
 
-async fn next_iss(stream: &mut Option<Iss>) -> Result<iss::Event> {
+async fn next_iss(stream: &mut Option<Iss>) -> iss::Event {
     match stream {
         Some(stream) => stream.next().await,
         None => pending().await,
     }
+}
+
+/// 공식 클라이언트는 PC 스튜디오 방송(DEVTYPE 0·30·미분류)만 3초 무수신 시 재연결
+fn rejoins_on_stall(devtype: &Value) -> bool {
+    let devtype = match devtype {
+        Value::String(devtype) => devtype.parse().ok(),
+        devtype => devtype.as_u64(),
+    };
+    !matches!(
+        devtype,
+        Some(1 | 2 | 3 | 6 | 11 | 12 | 13 | 20 | 21 | 22 | 31 | 51 | 52)
+    )
 }
 
 struct Session<'a> {
@@ -110,6 +122,9 @@ struct Session<'a> {
     start_pending: bool,
     quality: Quality,
     buffer_ms: u32,
+    /// 화질과 무관한 방송 공통 미디어 인덱스, 재연결 시 다음부터 이어받기
+    last_index: u64,
+    rejoin_on_stall: bool,
 }
 
 pub async fn run(client: &Client, socket: &mut WebSocket, bjid: &str) -> Result<()> {
@@ -125,6 +140,8 @@ pub async fn run(client: &Client, socket: &mut WebSocket, bjid: &str) -> Result<
         start_pending: false,
         quality: Quality::ORIGINAL,
         buffer_ms: 2000,
+        last_index: 0,
+        rejoin_on_stall: true,
     };
     loop {
         tokio::select! {
@@ -139,7 +156,7 @@ pub async fn run(client: &Client, socket: &mut WebSocket, bjid: &str) -> Result<
                 Some(Message::Binary(_)) => warn!("Ignoring binary agent message"),
             },
             event = next_gateway(&mut session.gateway) => session.gateway_event(socket, event?).await?,
-            event = next_iss(&mut session.iss) => session.iss_event(socket, event?).await?,
+            event = next_iss(&mut session.iss) => session.iss_event(socket, event).await?,
         }
         session.finish_start(socket).await?;
     }
@@ -166,10 +183,9 @@ impl Session<'_> {
             4 => self.join_broadcast(&data).await,
             5 => {
                 check(self.joined, "Center has not accepted the broadcast join")?;
-                let bno = self.broadcast()?.bno;
-                self.iss =
-                    Some(Iss::connect(self.client, bno, self.quality, self.buffer_ms).await?);
-                self.start_pending = true;
+                if self.connect_iss(socket, 0).await? {
+                    self.start_pending = true;
+                }
                 Ok(())
             }
             18 => {
@@ -180,8 +196,11 @@ impl Session<'_> {
                 )?;
                 self.quality = quality(&data["QUALITY"])?;
                 drop(self.iss.take());
-                self.iss =
-                    Some(Iss::connect(self.client, bno, self.quality, self.buffer_ms).await?);
+                if self.connect_iss(socket, 0).await?
+                    && let Some(stream) = self.iss.as_mut()
+                {
+                    stream.announce_quality = true;
+                }
                 Ok(())
             }
             30 => {
@@ -267,6 +286,8 @@ impl Session<'_> {
         self.joined = false;
         self.start_pending = false;
         self.channel_info = None;
+        self.last_index = 0;
+        self.rejoin_on_stall = true;
         self.broadcast = Some(broadcast);
         self.gateway = Some(gateway);
         Ok(())
@@ -291,6 +312,7 @@ impl Session<'_> {
         self.iss = None;
         self.joined = false;
         self.channel_info = None;
+        self.last_index = 0;
         self.gateway()?.send(bridge_text("INIT_BROAD", init)).await
     }
 
@@ -304,6 +326,7 @@ impl Session<'_> {
             return Ok(());
         };
         let Some(mut response) = control::native_reply(message) else {
+            debug!(%text, "Ignoring untranslated control message");
             return Ok(());
         };
         let success = response["RESULT"]
@@ -316,7 +339,11 @@ impl Session<'_> {
                 send(socket, response).await
             }
             Some(5) if success => {
-                self.channel_info = response.get_mut("DATA").map(Value::take);
+                let info = response.get_mut("DATA").map(Value::take);
+                self.rejoin_on_stall = info
+                    .as_ref()
+                    .is_none_or(|info| rejoins_on_stall(&info["DEVTYPE"]));
+                self.channel_info = info;
                 Ok(())
             }
             _ => send(socket, response).await,
@@ -327,16 +354,58 @@ impl Session<'_> {
         let stream = self.iss.as_mut().context("ISS is not connected")?;
         let packet = match event {
             iss::Event::Packet(packet) => packet,
-            iss::Event::KeepAlive => return stream.keep_alive().await,
+            iss::Event::KeepAlive => {
+                return match stream.keep_alive().await {
+                    Ok(()) => Ok(()),
+                    Err(error) => self.rejoin(socket, error).await,
+                };
+            }
+            iss::Event::Stall if self.rejoin_on_stall => {
+                return self
+                    .rejoin(socket, anyhow!("No ISS media for 3 seconds"))
+                    .await;
+            }
+            iss::Event::Stall => {
+                info!("No ISS media for 3 seconds; not a PC Studio broadcast, waiting");
+                return Ok(());
+            }
+            iss::Event::Lost(error) => return self.rejoin(socket, error).await,
         };
+        if packet.result < 0 {
+            warn!(
+                service = packet.service,
+                result = packet.result,
+                "ISS returned an error"
+            );
+            return self.change_cdn(socket).await;
+        }
         match packet.service {
             40006 => {
-                stream.codec = Some(protocol::codec(&packet.body)?);
-                if !self.start_pending {
-                    stream.start().await?;
-                    send(socket, reply(18, 0, json!({"QUALITY":stream.quality.id}))).await?;
-                }
+                let codec = match protocol::codec(&packet.body) {
+                    Ok(codec) => codec,
+                    Err(error) => {
+                        warn!(%error, "ISS join rejected");
+                        return self.change_cdn(socket).await;
+                    }
+                };
+                stream.codec = Some(codec);
                 info!(quality = stream.quality.id, "ISS joined");
+                // 공식 클라이언트는 ISS 직접 연결을 부모 세션 -98로 통지
+                send(
+                    socket,
+                    reply(22, 0, json!({"SESS":-98,"QUALITY":stream.quality.id})),
+                )
+                .await?;
+                if self.start_pending {
+                    return Ok(());
+                }
+                let announce = stream.announce_quality.then_some(stream.quality.id);
+                if let Err(error) = stream.start().await {
+                    return self.rejoin(socket, error).await;
+                }
+                if let Some(quality) = announce {
+                    send(socket, reply(18, 0, json!({"QUALITY":quality}))).await?;
+                }
             }
             40007 => {
                 let codec = stream.codec.context("ISS media arrived before join")?;
@@ -356,17 +425,74 @@ impl Session<'_> {
                 timeout(WRITE_TIMEOUT, socket.send(Message::Binary(converted)))
                     .await
                     .context("Video consumer is too slow")??;
+                if let Some(index) = protocol::media_index(&packet.body) {
+                    self.last_index = self.last_index.max(index);
+                }
             }
             // ISS 푸시 종료 통지
             40012 if stream.pushing => {
                 stream.pushing = false;
                 send_buffering(socket, stream).await?;
             }
-            // 40009 스트림 통계, 40010 CDN 변경 요청
+            40010 if protocol::cdn_change_requested(&packet.body) => {
+                warn!("ISS requested a CDN change");
+                return self.change_cdn(socket).await;
+            }
+            // 40009 스트림 통계
             40009 | 40010 | 40012 => {}
             service => warn!(service, "Ignoring unknown ISS service"),
         }
         Ok(())
+    }
+
+    /// 실패 시 공식 클라이언트처럼 재시도 없이 CDN 전환 요청
+    async fn connect_iss(&mut self, socket: &mut WebSocket, resume: u64) -> Result<bool> {
+        let bno = self.broadcast()?.bno;
+        match Iss::connect(self.client, bno, self.quality, self.buffer_ms, resume).await {
+            Ok(stream) => {
+                self.iss = Some(stream);
+                Ok(true)
+            }
+            Err(error) => {
+                warn!(%error, "ISS connection failed");
+                self.change_cdn(socket).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// 공식 클라이언트의 부모 재요청 결과와 동일: 새 배정 후 마지막 미디어 다음부터 한 번 재입장
+    async fn rejoin(&mut self, socket: &mut WebSocket, reason: anyhow::Error) -> Result<()> {
+        let Some(previous) = self.iss.take() else {
+            return Ok(());
+        };
+        // 입장 응답도 받지 못한 연결은 입장 실패와 같이 CDN 전환
+        if previous.codec.is_none() {
+            warn!(%reason, "ISS never accepted the join");
+            return self.change_cdn(socket).await;
+        }
+        warn!(%reason, "ISS connection lost; rejoining");
+        let resume = if self.last_index == 0 {
+            0
+        } else {
+            self.last_index + 1
+        };
+        if self.connect_iss(socket, resume).await?
+            && let Some(stream) = self.iss.as_mut()
+        {
+            stream.started = previous.started;
+            stream.pushing = previous.pushing;
+        }
+        Ok(())
+    }
+
+    async fn change_cdn(&mut self, socket: &mut WebSocket) -> Result<()> {
+        self.iss = None;
+        send(
+            socket,
+            reply(53, 0, json!({"status":1,"quality":self.quality.id})),
+        )
+        .await
     }
 
     async fn finish_start(&mut self, socket: &mut WebSocket) -> Result<()> {
@@ -382,12 +508,19 @@ impl Session<'_> {
         send(socket, reply(5, 0, info)).await?;
         send(
             socket,
-            reply(23, 0, json!({"SESS":-1,"liveViewerType":"soop-receiver","liveViewerVer":env!("CARGO_PKG_VERSION")})),
+            // 공식 SOOPStreamer 2.3.32 값, 브리지에는 센터 세션 키가 없어 SESS 생략
+            reply(
+                23,
+                0,
+                json!({"liveViewerType":"integ-win","liveViewerVer":"2.3.32"}),
+            ),
         )
         .await?;
         send(socket, reply(18, 0, json!({"QUALITY":stream.quality.id}))).await?;
-        stream.start().await?;
         self.start_pending = false;
+        if let Err(error) = stream.start().await {
+            return self.rejoin(socket, error).await;
+        }
         Ok(())
     }
 }
@@ -409,6 +542,16 @@ mod tests {
             Value::Null,
         ] {
             assert!(buffer_ms(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn only_pc_studio_broadcasts_rejoin_after_a_stall() {
+        for pc_studio in [json!("0"), json!("30"), json!(0), json!("99"), Value::Null] {
+            assert!(rejoins_on_stall(&pc_studio), "{pc_studio}");
+        }
+        for other in [json!("21"), json!("1"), json!(52)] {
+            assert!(!rejoins_on_stall(&other), "{other}");
         }
     }
 }

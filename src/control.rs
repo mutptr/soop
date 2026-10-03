@@ -1,7 +1,6 @@
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::fmt::Write;
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Deserialize)]
@@ -131,17 +130,11 @@ pub fn native_reply(mut message: Value) -> Option<Value> {
             9
         }
         "GETBJADCON" => {
-            rename(&mut data, &[("iBJAdConData", "LEN")]);
-            // 에이전트 JS가 decodeURIComponent 후 파싱
-            if let Some(object) = data.as_object_mut()
-                && let Some(content) = object.remove("pBJAdConData")
-            {
-                let content = match content {
-                    Value::String(content) => content,
-                    other => other.to_string(),
-                };
-                object.insert("DATA".to_owned(), percent_encode(&content).into());
-            }
+            // 브리지가 이미 percent 인코딩해 전달, 에이전트 JS는 decodeURIComponent
+            rename(
+                &mut data,
+                &[("iBJAdConData", "DATA"), ("iBJAdConDataLen", "LEN")],
+            );
             19
         }
         "BCONT_STATE" => {
@@ -185,18 +178,6 @@ pub fn native_reply(mut message: Value) -> Option<Value> {
     Some(reply(number, result, data))
 }
 
-fn percent_encode(text: &str) -> String {
-    text.bytes()
-        .fold(String::with_capacity(text.len()), |mut encoded, byte| {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                encoded.push(char::from(byte));
-            } else {
-                let _ = write!(encoded, "%{byte:02X}");
-            }
-            encoded
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,15 +201,15 @@ mod tests {
     }
 
     #[test]
-    fn bj_ad_content_is_percent_encoded_for_decode_uri_component() {
+    fn bj_ad_content_keeps_the_bridge_encoding() {
         let reply = native_reply(json!({
             "SVC":"GETBJADCON","RESULT":0,
-            "DATA":{"iBJAdConData":9,"pBJAdConData":"{\"u\":\"50%\"}"},
+            "DATA":{"uiBroadNo":7,"iBJAdConDataLen":12,"iBJAdConData":"%7B%22RESULT%22%3A0%7D"},
         }))
         .unwrap();
         assert_eq!(
             reply["DATA"],
-            json!({"LEN":9,"DATA":"%7B%22u%22%3A%2250%25%22%7D"})
+            json!({"uiBroadNo":7,"LEN":12,"DATA":"%7B%22RESULT%22%3A0%7D"})
         );
     }
 

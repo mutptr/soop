@@ -47,6 +47,7 @@ impl Quality {
 
 pub struct Packet {
     pub service: u32,
+    pub result: i32,
     pub body: Bytes,
 }
 
@@ -65,11 +66,6 @@ pub fn decode(buffer: &mut BytesMut) -> Result<Option<Packet>> {
         u32_at(buffer, 12) == service ^ result ^ length as u32,
         "ISS header checksum mismatch"
     );
-    ensure!(
-        result as i32 >= 0,
-        "ISS service {service}: error {}",
-        result as i32
-    );
     ensure!(length <= MAX_BODY, "ISS packet exceeds 10 MiB");
     if buffer.len() < length + 16 {
         return Ok(None);
@@ -77,6 +73,7 @@ pub fn decode(buffer: &mut BytesMut) -> Result<Option<Packet>> {
     let packet = buffer.split_to(length + 16).freeze();
     Ok(Some(Packet {
         service,
+        result: result as i32,
         body: packet.slice(16..),
     }))
 }
@@ -91,12 +88,15 @@ pub fn encode(service: u32, body: &[u8]) -> Bytes {
     packet.freeze()
 }
 
-pub fn join(key: &str, quality: Quality, buffer_ms: u32) -> Bytes {
+/// `resume`이 0이 아니면 마지막 미디어 다음 인덱스부터 버퍼 없이 이어받기
+pub fn join(key: &str, quality: Quality, buffer_ms: u32, resume: u64) -> Bytes {
     let mut body = [0_u8; 2584];
     body[..key.len()].copy_from_slice(key.as_bytes());
     body[256..260].copy_from_slice(&1_u32.to_le_bytes());
     body[260..264].copy_from_slice(b"Mac\0");
     body[2568..2572].copy_from_slice(&quality.mask.to_le_bytes());
+    body[2572..2580].copy_from_slice(&resume.to_le_bytes());
+    let buffer_ms = if resume == 0 { buffer_ms } else { u32::MAX };
     body[2580..2584].copy_from_slice(&buffer_ms.to_le_bytes());
     encode(40011, &body)
 }
@@ -127,6 +127,17 @@ pub fn codec(joined: &[u8]) -> Result<u16> {
         8 => 101,
         _ => 1,
     })
+}
+
+pub fn media_index(media: &[u8]) -> Option<u64> {
+    media
+        .get(8..16)
+        .map(|index| u64::from_le_bytes(index.try_into().unwrap()))
+}
+
+/// 40010 스트림 제어의 CDN 전환 명령
+pub fn cdn_change_requested(control: &[u8]) -> bool {
+    control.len() >= 1284 && u32_at(control, 256) == 1
 }
 
 pub fn live_cache(body: &[u8], video_version: u16) -> Result<Bytes> {
@@ -193,7 +204,18 @@ mod tests {
         rejected.put_i32_le(-1);
         rejected.put_u32_le(0);
         rejected.put_u32_le(40006 ^ u32::MAX);
-        assert!(decode(&mut rejected).is_err());
+        assert_eq!(decode(&mut rejected).unwrap().unwrap().result, -1);
+    }
+
+    #[test]
+    fn resumed_join_continues_after_the_last_media_without_buffering() {
+        let quality = Quality::ORIGINAL;
+        let fresh = join("k", quality, 2000, 0);
+        assert_eq!(&fresh[16 + 2572..16 + 2580], &[0; 8]);
+        assert_eq!(&fresh[16 + 2580..16 + 2584], &2000_u32.to_le_bytes());
+        let resumed = join("k", quality, 2000, 42);
+        assert_eq!(&resumed[16 + 2572..16 + 2580], &42_u64.to_le_bytes());
+        assert_eq!(&resumed[16 + 2580..16 + 2584], &u32::MAX.to_le_bytes());
     }
 
     #[test]

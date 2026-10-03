@@ -81,7 +81,40 @@ async fn serve(listener: TcpListener, app: Router) -> std::io::Result<()> {
 }
 
 fn allowed_origin(headers: &HeaderMap) -> bool {
-    headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) == Some("https://play.sooplive.com")
+    headers
+        .get(header::ORIGIN)
+        .and_then(|origin| origin.to_str().ok())
+        .is_some_and(soop_origin)
+}
+
+/// LivePlayer.js 서비스 도메인 판별과 동일: `(label.)*(ext-)?(sooplive.com|sooplive.co.kr)`
+fn soop_origin(origin: &str) -> bool {
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host)
+        .to_ascii_lowercase();
+    let Some(prefix) = ["sooplive.com", "sooplive.co.kr"]
+        .iter()
+        .find_map(|root| host.strip_suffix(root))
+    else {
+        return false;
+    };
+    let prefix = prefix.strip_suffix("ext-").unwrap_or(prefix);
+    prefix.is_empty()
+        || prefix.strip_suffix('.').is_some_and(|labels| {
+            labels.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            })
+        })
 }
 
 async fn package(
@@ -151,4 +184,31 @@ async fn agent(
             }
             close(&mut socket).await;
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soop_origin;
+
+    #[test]
+    fn only_soop_service_origins_reach_the_local_client() {
+        for allowed in [
+            "https://play.sooplive.com",
+            "https://play.sooplive.co.kr",
+            "http://play.sooplive.com",
+            "https://st-play.ext-sooplive.com",
+            "https://PLAY.SOOPLIVE.COM:443",
+        ] {
+            assert!(soop_origin(allowed), "{allowed}");
+        }
+        for denied in [
+            "https://evilsooplive.com",
+            "https://sooplive.com.evil.com",
+            "https://play..sooplive.com",
+            "ftp://play.sooplive.com",
+            "null",
+        ] {
+            assert!(!soop_origin(denied), "{denied}");
+        }
+    }
 }
