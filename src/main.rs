@@ -45,19 +45,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "soop=info".into()),
         )
         .init();
-    // 다른 PC에서 포트 매핑해 쓸 때는 LAN 주소와 고정 Agent 포트 지정, 기본은 loopback·임의 포트
-    let addresses: Vec<IpAddr> = match std::env::var("SOOP_LISTEN") {
-        Ok(list) => list
-            .split(',')
-            .map(|address| {
-                address
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("Invalid SOOP_LISTEN address {address}"))
-            })
-            .collect::<Result<_>>()?,
-        Err(_) => vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()],
-    };
+    // 다른 PC에서 포트 매핑해 쓸 때는 고정 Agent 포트 지정, 기본은 임의 포트
+    let addresses: [IpAddr; 2] = [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into()];
     let mut agent_port = match std::env::var("SOOP_AGENT_PORT") {
         Ok(port) => port.parse().context("Invalid SOOP_AGENT_PORT")?,
         Err(_) => 0,
