@@ -5,13 +5,15 @@ use crate::{
     gateway::{self, Gateway},
     iss::{self, Iss},
     protocol::{self, Quality},
+    websocket::Socket,
 };
-use anyhow::{Context, Result, anyhow, ensure};
-use axum::extract::ws::{Message, WebSocket};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{fmt, future::pending};
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
 use tracing::{debug, info, warn};
 
 /// 공식 에이전트처럼 로그만 남기고 세션 유지
@@ -38,7 +40,7 @@ fn check(condition: bool, message: &str) -> Result<()> {
     }
 }
 
-pub async fn send(socket: &mut WebSocket, message: Value) -> Result<()> {
+pub async fn send(socket: &mut Socket, message: Value) -> Result<()> {
     timeout(
         WRITE_TIMEOUT,
         socket.send(Message::Text(message.to_string().into())),
@@ -48,11 +50,7 @@ pub async fn send(socket: &mut WebSocket, message: Value) -> Result<()> {
     Ok(())
 }
 
-pub async fn close(socket: &mut WebSocket) {
-    let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
-}
-
-async fn send_buffering(socket: &mut WebSocket, stream: &Iss) -> Result<()> {
+async fn send_buffering(socket: &mut Socket, stream: &Iss) -> Result<()> {
     let status = if stream.pushing { 0 } else { 1 };
     send(
         socket,
@@ -127,7 +125,8 @@ struct Session<'a> {
     rejoin_on_stall: bool,
 }
 
-pub async fn run(client: &Client, socket: &mut WebSocket, bjid: &str) -> Result<()> {
+/// 브라우저가 닫으면 받은 Close 프레임 반환
+pub async fn run(client: &Client, socket: &mut Socket, bjid: &str) -> Result<Option<CloseFrame>> {
     let mut session = Session {
         client,
         bjid,
@@ -145,15 +144,17 @@ pub async fn run(client: &Client, socket: &mut WebSocket, bjid: &str) -> Result<
     };
     loop {
         tokio::select! {
-            message = socket.recv() => match message.transpose()? {
+            message = socket.next() => match message.transpose()? {
                 Some(Message::Text(text)) => match session.command(socket, &text).await {
                     Err(error) if error.is::<Invalid>() => warn!(%error, "Ignoring agent command"),
                     result => result?,
                 },
-                None | Some(Message::Close(_)) => return Ok(()),
+                Some(Message::Close(frame)) => return Ok(frame),
+                None => return Ok(None),
                 // Ping 응답은 tungstenite 자동 처리
                 Some(Message::Ping(_) | Message::Pong(_)) => {}
                 Some(Message::Binary(_)) => warn!("Ignoring binary agent message"),
+                Some(Message::Frame(_)) => bail!("Unexpected raw agent frame"),
             },
             event = next_gateway(&mut session.gateway) => session.gateway_event(socket, event?).await?,
             event = next_iss(&mut session.iss) => session.iss_event(socket, event).await?,
@@ -175,7 +176,7 @@ impl Session<'_> {
             .ok_or_else(|| invalid("Gateway is not connected"))
     }
 
-    async fn command(&mut self, socket: &mut WebSocket, text: &str) -> Result<()> {
+    async fn command(&mut self, socket: &mut Socket, text: &str) -> Result<()> {
         let Command { svc, data } =
             serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
         match number(&svc)? {
@@ -316,7 +317,7 @@ impl Session<'_> {
         self.gateway()?.send(bridge_text("INIT_BROAD", init)).await
     }
 
-    async fn gateway_event(&mut self, socket: &mut WebSocket, event: gateway::Event) -> Result<()> {
+    async fn gateway_event(&mut self, socket: &mut Socket, event: gateway::Event) -> Result<()> {
         let text = match event {
             gateway::Event::Text(text) => text,
             gateway::Event::KeepAlive => return self.gateway()?.keep_alive().await,
@@ -350,7 +351,7 @@ impl Session<'_> {
         }
     }
 
-    async fn iss_event(&mut self, socket: &mut WebSocket, event: iss::Event) -> Result<()> {
+    async fn iss_event(&mut self, socket: &mut Socket, event: iss::Event) -> Result<()> {
         let stream = self.iss.as_mut().context("ISS is not connected")?;
         let packet = match event {
             iss::Event::Packet(packet) => packet,
@@ -446,7 +447,7 @@ impl Session<'_> {
     }
 
     /// 실패 시 공식 클라이언트처럼 재시도 없이 CDN 전환 요청
-    async fn connect_iss(&mut self, socket: &mut WebSocket, resume: u64) -> Result<bool> {
+    async fn connect_iss(&mut self, socket: &mut Socket, resume: u64) -> Result<bool> {
         let bno = self.broadcast()?.bno;
         match Iss::connect(self.client, bno, self.quality, self.buffer_ms, resume).await {
             Ok(stream) => {
@@ -462,7 +463,7 @@ impl Session<'_> {
     }
 
     /// 공식 클라이언트의 부모 재요청 결과와 동일: 새 배정 후 마지막 미디어 다음부터 한 번 재입장
-    async fn rejoin(&mut self, socket: &mut WebSocket, reason: anyhow::Error) -> Result<()> {
+    async fn rejoin(&mut self, socket: &mut Socket, reason: anyhow::Error) -> Result<()> {
         let Some(previous) = self.iss.take() else {
             return Ok(());
         };
@@ -486,7 +487,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn change_cdn(&mut self, socket: &mut WebSocket) -> Result<()> {
+    async fn change_cdn(&mut self, socket: &mut Socket) -> Result<()> {
         self.iss = None;
         send(
             socket,
@@ -495,7 +496,7 @@ impl Session<'_> {
         .await
     }
 
-    async fn finish_start(&mut self, socket: &mut WebSocket) -> Result<()> {
+    async fn finish_start(&mut self, socket: &mut Socket) -> Result<()> {
         if !self.start_pending {
             return Ok(());
         }

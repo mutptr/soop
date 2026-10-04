@@ -4,30 +4,33 @@ mod gateway;
 mod iss;
 mod protocol;
 mod session;
+mod websocket;
 
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
-    extract::{
-        Path, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
-    },
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
     serve::ListenerExt,
 };
 use control::{Command, reply};
-use futures_util::future::try_join_all;
+use futures_util::{StreamExt, future::try_join_all};
 use reqwest::Client;
 use serde_json::json;
-use session::{close, send};
+use session::send;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::{CloseFrame, WebSocketConfig},
+};
 use tracing::{error, info};
+use websocket::{Socket, Upgrade, close, reply_close};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -146,28 +149,27 @@ fn soop_origin(origin: &str) -> bool {
         })
 }
 
-async fn package(
-    State(app): State<App>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Response {
+async fn package(State(app): State<App>, headers: HeaderMap, upgrade: Upgrade) -> Response {
     if !allowed_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    upgrade
-        .protocols(["package"])
-        .max_message_size(64 * 1024)
-        .write_buffer_size(0)
-        .on_upgrade(move |mut socket| async move {
-            if let Err(error) = package_session(&mut socket, app.agent_port).await {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024))
+        .write_buffer_size(0);
+    upgrade.on_upgrade("package", config, move |mut socket| async move {
+        match package_session(&mut socket, app.agent_port).await {
+            Ok(received) => reply_close(&mut socket, received).await,
+            Err(error) => {
                 error!(%error, "Package connection ended");
+                close(&mut socket).await;
             }
-            close(&mut socket).await;
-        })
+        }
+    })
 }
 
-async fn package_session(socket: &mut WebSocket, agent_port: u16) -> Result<()> {
-    while let Some(message) = socket.recv().await {
+/// 브라우저가 닫으면 받은 Close 프레임 반환
+async fn package_session(socket: &mut Socket, agent_port: u16) -> Result<Option<CloseFrame>> {
+    while let Some(message) = socket.next().await {
         match message? {
             Message::Text(text) => {
                 let command: Command = serde_json::from_str(&text)?;
@@ -179,20 +181,21 @@ async fn package_session(socket: &mut WebSocket, agent_port: u16) -> Result<()> 
                 };
                 send(socket, response).await?;
             }
-            Message::Close(_) => break,
+            Message::Close(frame) => return Ok(frame),
             // Ping 응답은 tungstenite 자동 처리
             Message::Ping(_) | Message::Pong(_) => {}
             Message::Binary(_) => bail!("Unsupported package message"),
+            Message::Frame(_) => bail!("Unexpected raw package frame"),
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn agent(
     State(app): State<App>,
     Path(bjid): Path<String>,
     headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
+    upgrade: Upgrade,
 ) -> Response {
     if !allowed_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -203,16 +206,18 @@ async fn agent(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    upgrade
-        .protocols(["agent"])
-        .max_message_size(protocol::MAX_BODY)
-        .write_buffer_size(0)
-        .on_upgrade(move |mut socket| async move {
-            if let Err(error) = session::run(&app.client, &mut socket, &bjid).await {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(protocol::MAX_BODY))
+        .write_buffer_size(0);
+    upgrade.on_upgrade("agent", config, move |mut socket| async move {
+        match session::run(&app.client, &mut socket, &bjid).await {
+            Ok(received) => reply_close(&mut socket, received).await,
+            Err(error) => {
                 error!(%error, "Agent connection ended");
+                close(&mut socket).await;
             }
-            close(&mut socket).await;
-        })
+        }
+    })
 }
 
 #[cfg(test)]
