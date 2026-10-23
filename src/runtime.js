@@ -1,0 +1,75 @@
+const chunks = globalThis.webpackChunklivetest;
+if (!Array.isArray(chunks)) throw new Error("SOOP webpack runtime missing");
+
+chunks.push([
+  ["soop-direct-hls"],
+  {},
+  (require) => {
+    const state = require(4683).A;
+    const StreamConnector = require(7437).A;
+    if (
+      typeof state.getIsSdkHls !== "function" ||
+      typeof state.shouldTryToConnectAgentFirst !== "function" ||
+      typeof StreamConnector.prototype.loadStreamUrl !== "function"
+    ) {
+      throw new Error("Unsupported SOOP player contract");
+    }
+
+    state.getIsSdkHls = () => false;
+    state.WARNING_shouldConnectToAgentForHighQuality = () => false;
+    state.shouldTryToConnectAgentFirst = () => false;
+    state.isQualityConnectToAgent = () => false;
+
+    StreamConnector.prototype.loadStreamUrl = async function () {
+      const bjid = state.szBjId;
+      const bno = Number(state.originBroadNo);
+      const authResponse = await fetch(apiUrl, {
+        method: "POST",
+        credentials: "omit",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bjid, bno }),
+      });
+      if (!authResponse.ok) throw new Error(await authResponse.text());
+      const playback = await authResponse.json();
+      if (playback.bj_id !== bjid || playback.broad_no !== bno) {
+        throw new Error("SOOP mobile playback broadcast mismatch");
+      }
+
+      const manager = new URL(playback.resource_manager_url);
+      manager.search = new URLSearchParams({
+        broad_key: `${bno}-common-master-hls`,
+        return_type: playback.cdn,
+        use_cors: "true",
+        cors_origin_url: location.host,
+        player_mode: state.mode,
+      });
+      const assignmentResponse = await fetch(manager, {
+        credentials: "omit",
+        cache: "no-store",
+      });
+      if (!assignmentResponse.ok) {
+        throw new Error(`SOOP HLS assignment: ${assignmentResponse.status}`);
+      }
+      const assignment = await assignmentResponse.json();
+      if (assignment.result !== "1" || !assignment.view_url) {
+        throw new Error("SOOP HLS assignment unavailable");
+      }
+      const aid = playback.hls_authentication_key.auto;
+      if (!aid) throw new Error("SOOP mobile HLS credential missing");
+      const url = new URL(assignment.view_url);
+      url.searchParams.set("aid", aid);
+      if (state.szBjId !== bjid || Number(state.originBroadNo) !== bno) {
+        throw new Error("Broadcast changed during HLS assignment");
+      }
+
+      state.szAID = aid;
+      state.szStreamUrl = url.href;
+      state.isLowLatency = false;
+      this.streamer.isUsingAgent = false;
+      this.streamer.config.broadInfo = state;
+      await this.streamer.requestHlsToMakeMedia();
+      return true;
+    };
+  },
+]);

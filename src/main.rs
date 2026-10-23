@@ -1,43 +1,62 @@
-mod broadcast;
-mod control;
-mod gateway;
-mod iss;
-mod protocol;
-mod session;
-mod websocket;
-
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use axum::{
-    Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    Json, Router,
+    extract::{Path, RawQuery, State},
+    http::{HeaderMap, Method, StatusCode, header, uri::Authority},
     response::{IntoResponse, Response},
-    routing::get,
-    serve::ListenerExt,
+    routing::{get, post},
 };
-use control::{Command, reply};
-use futures_util::{StreamExt, future::try_join_all};
+use bytes::Bytes;
+use lru::LruCache;
 use reqwest::Client;
-use serde_json::json;
-use session::send;
+use serde::{Deserialize, Serialize};
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    collections::BTreeMap,
+    net::{Ipv4Addr, SocketAddrV4},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::{
-    Message,
-    protocol::{CloseFrame, WebSocketConfig},
-};
-use tracing::{error, info};
-use websocket::{Socket, Upgrade, close, reply_close};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const LISTEN_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3001);
+const UPSTREAM: &str = "https://static.sooplive.com/asset/app/liveplayer/player/dist/";
+const MOBILE_API: &str = "https://api.m.sooplive.com/broad/a/watch";
+const APP_USER_AGENT: &str = "kr.co.nowcom.mobile.afreeca/8.33.0 (Android 14; Pixel 8) Sooplive API/8.33.0 device_id=; store/google;";
+const RUNTIME: &str = include_str!("runtime.js");
 
 #[derive(Clone)]
 struct App {
     client: Client,
-    agent_port: u16,
+    bundles: Arc<Mutex<LruCache<String, Bytes>>>,
+}
+
+#[derive(Deserialize)]
+struct WatchRequest {
+    bjid: String,
+    bno: u32,
+}
+
+#[derive(Deserialize)]
+struct WatchResponse {
+    result: i32,
+    data: Option<Playback>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Playback {
+    broad_no: u32,
+    bj_id: String,
+    resource_manager_url: String,
+    cdn: String,
+    hls_authentication_key: BTreeMap<String, String>,
+    #[serde(skip_serializing)]
+    is_adult: bool,
+    #[serde(skip_serializing)]
+    subscription_only: u32,
+    #[serde(skip_serializing)]
+    ppv_id: u32,
 }
 
 #[tokio::main]
@@ -57,69 +76,176 @@ async fn main() -> Result<()> {
             "%Y-%m-%d %H:%M:%S".to_owned(),
         ))
         .init();
-    // 다른 PC에서 포트 매핑해 쓸 때는 고정 Agent 포트 지정, 기본은 임의 포트
-    let addresses: [IpAddr; 2] = [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::LOCALHOST.into()];
-    let mut agent_port = match std::env::var("SOOP_AGENT_PORT") {
-        Ok(port) => port.parse().context("Invalid SOOP_AGENT_PORT")?,
-        Err(_) => 0,
-    };
-    let mut package_listeners = Vec::with_capacity(addresses.len());
-    let mut agent_listeners = Vec::with_capacity(addresses.len());
-    for &address in &addresses {
-        package_listeners.push(TcpListener::bind((address, 21201)).await.with_context(|| {
-            format!("Port 21201 on {address} is occupied; close the official SOOP Client first")
-        })?);
-        let agent = TcpListener::bind((address, agent_port))
-            .await
-            .with_context(|| format!("Agent port {agent_port} on {address} is occupied"))?;
-        agent_port = agent.local_addr()?.port();
-        agent_listeners.push(agent);
-    }
-    let app = App {
+
+    let state = App {
         client: Client::builder().timeout(Duration::from_secs(10)).build()?,
-        agent_port,
+        bundles: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(32).unwrap()))),
     };
-    let package = Router::new()
-        .route("/Websocket", get(package))
-        .with_state(app.clone());
-    let agent = Router::new()
-        .route("/Websocket/{bjid}", get(agent))
-        .with_state(app);
-    info!(?addresses, agent_port, "SOOP video receiver ready");
-    try_join_all(
-        package_listeners
-            .into_iter()
-            .map(|listener| serve(listener, package.clone()))
-            .chain(
-                agent_listeners
-                    .into_iter()
-                    .map(|listener| serve(listener, agent.clone())),
-            ),
-    )
-    .await?;
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            origin.to_str().is_ok_and(soop_origin)
+        }))
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE, header::CACHE_CONTROL])
+        .allow_private_network(true)
+        .max_age(Duration::from_secs(600));
+    let app = Router::new()
+        .route("/api/watch", post(watch))
+        .route("/{file}", get(bundle))
+        .layer(cors)
+        .with_state(state);
+    let listener = TcpListener::bind(LISTEN_ADDR).await?;
+    tracing::info!(address = %listener.local_addr()?, "SOOP direct HLS patch server ready");
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn serve(listener: TcpListener, app: Router) -> std::io::Result<()> {
-    axum::serve(
-        listener.tap_io(|tcp| {
-            if let Err(error) = tcp.set_nodelay(true) {
-                error!(%error, "Setting local TCP_NODELAY failed");
+async fn bundle(
+    State(app): State<App>,
+    Path(file): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if !file.ends_with(".js")
+        || !file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Ok((StatusCode::NOT_FOUND, "Unknown player bundle").into_response());
+    }
+    let host: Authority = headers
+        .get(header::HOST)
+        .context("Missing Host header")?
+        .to_str()?
+        .parse()?;
+    let suffix = query.map_or_else(|| file.clone(), |query| format!("{file}?{query}"));
+    let cache_key = format!("{host}/{suffix}");
+    let bypass_cache = headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|directive| matches!(directive.trim(), "no-cache" | "no-store" | "max-age=0"))
+        });
+    let cached = if bypass_cache {
+        None
+    } else {
+        app.bundles.lock().unwrap().get(&cache_key).cloned()
+    };
+    let body = match cached {
+        Some(body) => body,
+        None => {
+            let response = app.client.get(format!("{UPSTREAM}{suffix}")).send().await?;
+            let status = response.status();
+            if !status.is_success() {
+                return Ok((status, "SOOP player bundle unavailable").into_response());
             }
-        }),
-        app,
+            let body = response.bytes().await?;
+            let body = if file == "LivePlayer.js" {
+                patch_bundle(&body, &format!("http://{host}/api/watch"))?
+            } else {
+                body
+            };
+            app.bundles.lock().unwrap().put(cache_key, body.clone());
+            body
+        }
+    };
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
     )
-    .await
+        .into_response())
 }
 
-fn allowed_origin(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ORIGIN)
-        .and_then(|origin| origin.to_str().ok())
-        .is_some_and(soop_origin)
+fn patch_bundle(body: &[u8], api_url: &str) -> Result<Bytes> {
+    let text = std::str::from_utf8(body)?;
+    // 두 플레이어 버전에서 확인한 webpack 모듈 계약. 변경 시 원본 P2P 코드로 조용히 복귀하지 않음.
+    for marker in [
+        "webpackChunklivetest",
+        "4683:(",
+        "7437:(",
+        "WARNING_shouldConnectToAgentForHighQuality",
+        "getIsSdkHls",
+    ] {
+        ensure!(text.contains(marker), "Unsupported SOOP bundle: {marker}");
+    }
+    let api_url = serde_json::to_string(api_url)?;
+    let mut patched = String::with_capacity(text.len() + RUNTIME.len() + api_url.len() + 64);
+    patched.push_str(text);
+    patched.push_str("\n;((apiUrl)=>{\n");
+    patched.push_str(RUNTIME);
+    patched.push_str("\n})(");
+    patched.push_str(&api_url);
+    patched.push_str(");\n");
+    Ok(patched.into())
 }
 
-/// LivePlayer.js 서비스 도메인 판별과 동일: `(label.)*(ext-)?(sooplive.com|sooplive.co.kr)`
+async fn watch(
+    State(app): State<App>,
+    Json(request): Json<WatchRequest>,
+) -> Result<Response, AppError> {
+    if request.bjid.is_empty() || request.bno == 0 {
+        return Ok((StatusCode::BAD_REQUEST, "Invalid broadcast").into_response());
+    }
+    let response: WatchResponse = app
+        .client
+        .post(MOBILE_API)
+        .header(header::USER_AGENT, APP_USER_AGENT)
+        .header(header::REFERER, "https://android.sooplive.com")
+        .header(header::ACCEPT_LANGUAGE, "ko")
+        .form(&[
+            ("bj_id", request.bjid.as_str()),
+            ("broad_no", &request.bno.to_string()),
+            ("password", ""),
+            ("confirm_adult", ""),
+            ("device_id", ""),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if response.result != 1 {
+        tracing::info!(
+            bjid = request.bjid,
+            bno = request.bno,
+            result = response.result,
+            "Anonymous mobile playback unavailable"
+        );
+        return Ok((
+            StatusCode::FORBIDDEN,
+            "Only public, unrestricted broadcasts are supported",
+        )
+            .into_response());
+    }
+    let playback = response.data.context("Mobile playback data missing")?;
+    if playback.broad_no != request.bno || playback.bj_id != request.bjid {
+        return Err(anyhow::anyhow!("Mobile playback broadcast mismatch").into());
+    }
+    if playback.is_adult || playback.subscription_only != 0 || playback.ppv_id != 0 {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            "Only public, unrestricted broadcasts are supported",
+        )
+            .into_response());
+    }
+    if !playback
+        .hls_authentication_key
+        .get("auto")
+        .is_some_and(|token| !token.is_empty())
+    {
+        return Err(anyhow::anyhow!("Mobile HLS auto credential missing").into());
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(playback)).into_response())
+}
+
 fn soop_origin(origin: &str) -> bool {
     let Some(authority) = origin
         .strip_prefix("https://")
@@ -127,122 +253,82 @@ fn soop_origin(origin: &str) -> bool {
     else {
         return false;
     };
-    let host = authority
-        .split_once(':')
-        .map_or(authority, |(host, _)| host)
-        .to_ascii_lowercase();
-    let Some(prefix) = ["sooplive.com", "sooplive.co.kr"]
-        .iter()
-        .find_map(|root| host.strip_suffix(root))
-    else {
+    let Ok(authority) = authority.parse::<Authority>() else {
         return false;
     };
-    let prefix = prefix.strip_suffix("ext-").unwrap_or(prefix);
-    prefix.is_empty()
-        || prefix.strip_suffix('.').is_some_and(|labels| {
-            labels.split('.').all(|label| {
-                !label.is_empty()
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-            })
-        })
-}
-
-async fn package(State(app): State<App>, headers: HeaderMap, upgrade: Upgrade) -> Response {
-    if !allowed_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+    if authority.as_str().contains('@') {
+        return false;
     }
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(64 * 1024))
-        .write_buffer_size(0);
-    upgrade.on_upgrade("package", config, move |mut socket| async move {
-        match package_session(&mut socket, app.agent_port).await {
-            Ok(received) => reply_close(&mut socket, received).await,
-            Err(error) => {
-                error!(%error, "Package connection ended");
-                close(&mut socket).await;
-            }
-        }
+    let host = authority.host();
+    [
+        "sooplive.com",
+        "sooplive.co.kr",
+        "ext-sooplive.com",
+        "ext-sooplive.co.kr",
+    ]
+    .iter()
+    .any(|domain| {
+        host.eq_ignore_ascii_case(domain)
+            || host
+                .get(..host.len().saturating_sub(domain.len()))
+                .is_some_and(|prefix| {
+                    !prefix.is_empty()
+                        && prefix.ends_with('.')
+                        && host[prefix.len()..].eq_ignore_ascii_case(domain)
+                        && prefix[..prefix.len() - 1].split('.').all(|label| {
+                            !label.is_empty()
+                                && label
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                        })
+                })
     })
 }
 
-/// 브라우저가 닫으면 받은 Close 프레임 반환
-async fn package_session(socket: &mut Socket, agent_port: u16) -> Result<Option<CloseFrame>> {
-    while let Some(message) = socket.next().await {
-        match message? {
-            Message::Text(text) => {
-                let command: Command = serde_json::from_str(&text)?;
-                let response = match command.svc.as_str() {
-                    Some("CAPTION") if command.data["nCaption"] == 5 => {
-                        reply("HTMLPORT", 0, json!({"HTMLPLAYER_PORT":agent_port}))
-                    }
-                    _ => reply("USERERROR", -1, json!({"ERRORCODE":-1})),
-                };
-                send(socket, response).await?;
-            }
-            Message::Close(frame) => return Ok(frame),
-            // Ping 응답은 tungstenite 자동 처리
-            Message::Ping(_) | Message::Pong(_) => {}
-            Message::Binary(_) => bail!("Unsupported package message"),
-            Message::Frame(_) => bail!("Unexpected raw package frame"),
-        }
+struct AppError(anyhow::Error);
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        tracing::error!(error = ?self.0, "SOOP upstream or player contract failure");
+        (
+            StatusCode::BAD_GATEWAY,
+            "SOOP upstream or player contract failure",
+        )
+            .into_response()
     }
-    Ok(None)
 }
 
-async fn agent(
-    State(app): State<App>,
-    Path(bjid): Path<String>,
-    headers: HeaderMap,
-    upgrade: Upgrade,
-) -> Response {
-    if !allowed_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+impl<E: Into<anyhow::Error>> From<E> for AppError {
+    fn from(error: E) -> Self {
+        Self(error.into())
     }
-    if bjid.is_empty()
-        || bjid.len() > 64
-        || !bjid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(protocol::MAX_BODY))
-        .write_buffer_size(0);
-    upgrade.on_upgrade("agent", config, move |mut socket| async move {
-        match session::run(&app.client, &mut socket, &bjid).await {
-            Ok(received) => reply_close(&mut socket, received).await,
-            Err(error) => {
-                error!(%error, "Agent connection ended");
-                close(&mut socket).await;
-            }
-        }
-    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::soop_origin;
+    use super::*;
 
     #[test]
-    fn only_soop_service_origins_reach_the_local_client() {
-        for allowed in [
+    fn cors_accepts_soop_origins_without_accepting_lookalike_hosts() {
+        for origin in [
             "https://play.sooplive.com",
             "https://play.sooplive.co.kr",
             "http://play.sooplive.com",
             "https://st-play.ext-sooplive.com",
             "https://PLAY.SOOPLIVE.COM:443",
         ] {
-            assert!(soop_origin(allowed), "{allowed}");
+            assert!(soop_origin(origin), "{origin}");
         }
-        for denied in [
+        for origin in [
             "https://evilsooplive.com",
             "https://sooplive.com.evil.com",
             "https://play..sooplive.com",
+            "https://evil@play.sooplive.com",
+            "https://play.sooplive.com/path",
             "ftp://play.sooplive.com",
             "null",
         ] {
-            assert!(!soop_origin(denied), "{denied}");
+            assert!(!soop_origin(origin), "{origin}");
         }
     }
 }

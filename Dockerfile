@@ -1,5 +1,5 @@
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --chmod=0555 soop /app/soop
 WORKDIR /app
-EXPOSE 21201 21202
+EXPOSE 3001
 ENTRYPOINT ["/app/soop"]
