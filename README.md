@@ -12,24 +12,27 @@ PC SOOP 플레이어를 모바일 앱 CDN의 HLS로 재생하는 JS 패치 서�
 cargo run --release
 ```
 
-서버에서만 프로세스를 실행한다. `0.0.0.0:3001`로 수신하며 하나의 서버를 여러 클라이언트가 함께 사용한다. 각 클라이언트에는 SOOP 프로그램이나 패치 서버를 실행할 필요 없이 Redirector만 설정한다.
+`0.0.0.0:3000`으로 수신한다. 하나의 서버를 여러 클라이언트가 함께 사용할 수 있으며, 각 클라이언트에는 Redirector만 설정하면 된다.
 
-HTTP 포트는 `3001`이다. 같은 호스트의 chzzk 패치 서버(`3000`)와 함께 실행할 수 있다.
+HTTPS 리버스 프록시를 사용할 때는 `X-Forwarded-Proto`에 원래 요청의 스킴을 전달해야 한다. 이 헤더는 신뢰할 수 있는 프록시에서만 설정하도록 한다.
 
 Redirector에서 `LivePlayer.js` 요청만 패치 서버로 보낸다.
 
 | 설정 | 값 |
 |---|---|
+| Description | `SOOP direct HLS` |
+| Example URL | `https://static.sooplive.com/asset/app/liveplayer/player/dist/LivePlayer.js?_=20261115` |
 | Pattern type | Regular Expression |
 | Include pattern | `^https://static\.sooplive\.(?:com|co\.kr)/asset/app/liveplayer/player/dist/LivePlayer\.js(\?.*)?$` |
-| Redirect to | `http://10.6.1.1:3001/LivePlayer.js$1` |
-| Applies to | Script 요청 |
+| Redirect to | `https://patch.example.com/LivePlayer.js$1` |
+| Process matches | No Processing |
+| Show advanced options → Applies to | Script만 선택 |
 
-`$1`은 버전 쿼리 문자열을 유지한다. 모든 클라이언트가 같은 서버 주소를 사용한다. `10.6.1.1`은 클라이언트에서 접근 가능한 실제 서버 주소로 바꿀 수 있다. Windows 포트 프록시나 클라이언트의 관리자 권한은 필요 없다.
+`patch.example.com`은 실제 패치 서버 주소로 바꾼다. `$1`은 버전 쿼리 문자열을 유지한다. 기존 SOOP/아프리카 플레이어 리다이렉트 규칙은 꺼서 중복 적용을 피하고, 저장 후 SOOP 방송 페이지를 강력 새로고침한다.
 
 다른 JS는 기존 CDN에서 받아도 된다. Webpack이 추가 JS를 패치 서버에 요청하는 경우 서버가 같은 dist 경로에서 가져온다.
 
-Chrome/Chromium이 로컬 네트워크 접근을 요청하면 각 클라이언트에서 SOOP 사이트에 허용해야 한다. 차단한 경우 사이트 권한에서 허용한 뒤 새로고침한다. HTTPS 페이지에서 HTTP LAN 서버로의 요청이 혼합 콘텐츠로 차단되면 SOOP 사이트의 안전하지 않은 콘텐츠 권한도 확인한다. 패치 서버는 SOOP 출처에만 CORS를 허용한다.
+패치 서버는 SOOP 출처에만 CORS를 허용한다.
 
 ## 동작
 
@@ -49,8 +52,12 @@ Chrome/Chromium이 로컬 네트워크 접근을 요청하면 각 클라이언�
 
 공개·비로그인 방송만 지원한다. 성인·구독 전용·유료 방송과 비밀번호 방송을 우회하지 않으며, 사용자 로그인 쿠키를 인증 서버에 전달하지 않는다. HLS 재생은 기존 ISS 저지연 모드보다 지연이 커질 수 있다.
 
-SOOP 번들의 webpack 모듈 계약이 바뀌면 패치를 실패 처리한다. 원본 P2P 코드로 자동 복귀하지 않는다. JS 캐시는 요청 호스트와 버전 쿼리별 32개이며 `Cache-Control: no-cache` 요청으로 갱신할 수 있다.
+SOOP 번들의 webpack 모듈 계약이 바뀌면 패치를 실패 처리한다. 원본 P2P 코드로 자동 복귀하지 않는다. JS 캐시는 요청 스킴·호스트·버전 쿼리별 32개이며 `Cache-Control: no-cache` 요청으로 갱신할 수 있다.
 
-## 배포
+## 빌드
 
-기존 `just build` / `just publish`를 사용한다. 원격 compose의 SOOP 포트 매핑을 `3001:3001`로 설정하고, 서버 방화벽에서도 클라이언트의 `3001/tcp` 접근을 허용해야 한다. 기존 ISS의 `21201`/`21202` 매핑은 새 서버에서 사용하지 않는다.
+```sh
+just build
+```
+
+Linux musl 실행 파일을 `target/x86_64-unknown-linux-musl/release/soop`에 생성한다.
