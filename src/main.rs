@@ -20,7 +20,7 @@ use std::{
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-const LISTEN_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3001);
+const LISTEN_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3000);
 const UPSTREAM: &str = "https://static.sooplive.com/asset/app/liveplayer/player/dist/";
 const MOBILE_API: &str = "https://api.m.sooplive.com/broad/a/watch";
 const APP_USER_AGENT: &str = "kr.co.nowcom.mobile.afreeca/8.33.0 (Android 14; Pixel 8) Sooplive API/8.33.0 device_id=; store/google;";
@@ -118,8 +118,16 @@ async fn bundle(
         .context("Missing Host header")?
         .to_str()?
         .parse()?;
+    let scheme = if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|value| value == "https")
+    {
+        "https"
+    } else {
+        "http"
+    };
     let suffix = query.map_or_else(|| file.clone(), |query| format!("{file}?{query}"));
-    let cache_key = format!("{host}/{suffix}");
+    let cache_key = format!("{scheme}://{host}/{suffix}");
     let bypass_cache = headers
         .get(header::CACHE_CONTROL)
         .and_then(|value| value.to_str().ok())
@@ -143,7 +151,7 @@ async fn bundle(
             }
             let body = response.bytes().await?;
             let body = if file == "LivePlayer.js" {
-                patch_bundle(&body, &format!("http://{host}/api/watch"))?
+                patch_bundle(&body, &format!("{scheme}://{host}/api/watch"))?
             } else {
                 body
             };
