@@ -21,9 +21,9 @@ Redirector에서 `LivePlayer.js` 요청만 패치 서버로 보낸다.
 | 설정 | 값 |
 |---|---|
 | Description | `SOOP direct HLS` |
-| Example URL | `https://static.sooplive.com/asset/app/liveplayer/player/dist/LivePlayer.js?_=20261115` |
+| Example URL | `https://static.sooplive.com/build/liveplayer-core/dist/LivePlayer.js?_=202610201100` |
 | Pattern type | Regular Expression |
-| Include pattern | `^https://static\.sooplive\.(?:com|co\.kr)/asset/app/liveplayer/player/dist/LivePlayer\.js(\?.*)?$` |
+| Include pattern | `^https://static\.sooplive\.(?:com|co\.kr)/build/liveplayer-core/dist/LivePlayer\.js(\?.*)?$` |
 | Redirect to | `https://patch.example.com/LivePlayer.js$1` |
 | Process matches | No Processing |
 | Show advanced options → Applies to | Script만 선택 |

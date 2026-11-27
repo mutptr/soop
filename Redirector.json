@@ -1,0 +1,20 @@
+{
+  "createdBy": "Redirector v3.5.3",
+  "redirects": [
+    {
+      "description": "SOOP direct HLS",
+      "exampleUrl": "https://static.sooplive.com/build/liveplayer-core/dist/LivePlayer.js?_=202610201100",
+      "exampleResult": "https://soop.cinderace.cc/LivePlayer.js?_=202610201100",
+      "error": null,
+      "includePattern": "^https://static\\.sooplive\\.(?:com|co\\.kr)/build/liveplayer-core/dist/LivePlayer\\.js(\\?.*)?$",
+      "excludePattern": "",
+      "patternDesc": "",
+      "redirectUrl": "https://soop.cinderace.cc/LivePlayer.js$1",
+      "patternType": "R",
+      "processMatches": "noProcessing",
+      "disabled": false,
+      "grouped": false,
+      "appliesTo": ["script"]
+    }
+  ]
+}

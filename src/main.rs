@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const LISTEN_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3000);
-const UPSTREAM: &str = "https://static.sooplive.com/asset/app/liveplayer/player/dist/";
+const UPSTREAM: &str = "https://static.sooplive.com/build/liveplayer-core/dist/";
 const MOBILE_API: &str = "https://api.m.sooplive.com/broad/a/watch";
 const APP_USER_AGENT: &str = "kr.co.nowcom.mobile.afreeca/8.33.0 (Android 14; Pixel 8) Sooplive API/8.33.0 device_id=; store/google;";
 const RUNTIME: &str = include_str!("runtime.js");
