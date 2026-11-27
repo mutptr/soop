@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 axum = "0.8.9"
 reqwest = { version = "0.13.5", features = [
     "json",
