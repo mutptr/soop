@@ -6,11 +6,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use reqwest::Client;
+use reqwest::{
+    Client,
+    header::{self as reqwest_header, HeaderValue},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 use tokio::net::TcpListener;
@@ -18,8 +22,14 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const LISTEN_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3000);
 const MOBILE_API: &str = "https://api.m.sooplive.com/broad/a/watch";
-const APP_USER_AGENT: &str = "kr.co.nowcom.mobile.afreeca/8.33.0 (Android 14; Pixel 8) Sooplive API/8.33.0 device_id=; store/google;";
+const APP_VERSION: &str = "8.36.2";
 const RUNTIME: &str = include_str!("runtime.js");
+
+#[derive(Clone)]
+struct App {
+    client: Client,
+    device_id: Arc<str>,
+}
 
 #[derive(Deserialize)]
 struct WatchRequest {
@@ -66,7 +76,7 @@ async fn main() -> Result<()> {
         ))
         .init();
 
-    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    let state = mobile_app()?;
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| {
             origin.to_str().is_ok_and(soop_origin)
@@ -79,11 +89,46 @@ async fn main() -> Result<()> {
         .route("/api/watch", post(watch))
         .route("/LivePlayer.js", get(loader))
         .layer(cors)
-        .with_state(client);
+        .with_state(state);
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
     tracing::info!(address = %listener.local_addr()?, "SOOP direct HLS patch server ready");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+// Android 앱 8.36.2의 비로그인 API 요청과 같은 헤더(cqr·wpl·jun). device_id는 프로세스마다 새로 생성.
+fn mobile_app() -> Result<App> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    let device_id = format!("{:032x}", u128::from_be_bytes(bytes));
+    let user_agent = format!(
+        "kr.co.nowcom.mobile.afreeca/{APP_VERSION} (Android 14; Pixel 8) Sooplive API/{APP_VERSION} device_id={device_id}; store/P;"
+    );
+    let headers = reqwest_header::HeaderMap::from_iter([
+        (
+            reqwest_header::REFERER,
+            HeaderValue::from_static("https://android.sooplive.com"),
+        ),
+        (
+            reqwest_header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("ko_KR"),
+        ),
+        (
+            reqwest_header::COOKIE,
+            HeaderValue::from_str(&format!(
+                "__uuid={device_id};theme=white;_lang=ko_KR;_nation=KR"
+            ))?,
+        ),
+    ]);
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(user_agent)
+        .default_headers(headers)
+        .build()?;
+    Ok(App {
+        client,
+        device_id: device_id.into(),
+    })
 }
 
 async fn loader(headers: HeaderMap) -> Result<Response, AppError> {
@@ -116,23 +161,21 @@ async fn loader(headers: HeaderMap) -> Result<Response, AppError> {
 }
 
 async fn watch(
-    State(client): State<Client>,
+    State(app): State<App>,
     Json(request): Json<WatchRequest>,
 ) -> Result<Response, AppError> {
     if request.bjid.is_empty() || request.bno == 0 {
         return Ok((StatusCode::BAD_REQUEST, "Invalid broadcast").into_response());
     }
-    let response: WatchResponse = client
+    let response: WatchResponse = app
+        .client
         .post(MOBILE_API)
-        .header(header::USER_AGENT, APP_USER_AGENT)
-        .header(header::REFERER, "https://android.sooplive.com")
-        .header(header::ACCEPT_LANGUAGE, "ko")
         .form(&[
+            ("broad_no", request.bno.to_string().as_str()),
             ("bj_id", request.bjid.as_str()),
-            ("broad_no", &request.bno.to_string()),
             ("password", ""),
-            ("confirm_adult", ""),
-            ("device_id", ""),
+            ("confirm_adult", "1"),
+            ("device_id", &*app.device_id),
         ])
         .send()
         .await?
