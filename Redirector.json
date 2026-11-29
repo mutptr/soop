@@ -7,7 +7,7 @@
       "exampleResult": "https://soop.cinderace.cc/LivePlayer.js?_=202610201100",
       "error": null,
       "includePattern": "^https://static\\.sooplive\\.(?:com|co\\.kr)/build/liveplayer-core/dist/LivePlayer\\.js(\\?.*)?$",
-      "excludePattern": "[?&]soop_direct=",
+      "excludePattern": "#soop_direct$",
       "patternDesc": "",
       "redirectUrl": "https://soop.cinderace.cc/LivePlayer.js$1",
       "patternType": "R",

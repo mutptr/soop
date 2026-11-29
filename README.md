@@ -24,14 +24,14 @@ Redirector에서 `LivePlayer.js` 요청만 패치 서버로 보낸다.
 | Example URL | `https://static.sooplive.com/build/liveplayer-core/dist/LivePlayer.js?_=202610201100` |
 | Pattern type | Regular Expression |
 | Include pattern | `^https://static\.sooplive\.(?:com|co\.kr)/build/liveplayer-core/dist/LivePlayer\.js(\?.*)?$` |
-| Exclude pattern | `[?&]soop_direct=` |
+| Exclude pattern | `#soop_direct$` |
 | Redirect to | `https://patch.example.com/LivePlayer.js$1` |
 | Process matches | No Processing |
 | Show advanced options → Applies to | Script만 선택 |
 
 `patch.example.com`은 실제 패치 서버 주소로 바꾼다. `$1`은 버전 쿼리 문자열을 유지한다. Exclude pattern은 로더가 불러오는 원본 `LivePlayer.js`가 다시 리다이렉트되지 않게 한다. 기존 SOOP/아프리카 플레이어 리다이렉트 규칙은 꺼서 중복 적용을 피하고, 저장 후 SOOP 방송 페이지를 강력 새로고침한다.
 
-로더는 `document.write`로 원본 `LivePlayer.js`(`soop_direct=0` 추가)와 패치 코드를 차례로 실행한다. 원본과 webpack 추가 JS는 SOOP CDN에서 직접 받는다.
+로더는 `document.write`로 원본 `LivePlayer.js`(`#soop_direct` 추가)와 패치 코드를 차례로 실행한다. 프래그먼트는 HTTP 요청에 포함되지 않으므로 SOOP에는 원래 URL 그대로 요청된다. 원본과 webpack 추가 JS는 SOOP CDN에서 직접 받는다.
 
 패치 서버는 SOOP 출처에만 CORS를 허용한다.
 

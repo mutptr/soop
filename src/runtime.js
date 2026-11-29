@@ -1,5 +1,5 @@
 const original = new URL(document.currentScript.src);
-original.searchParams.set("soop_direct", "0");
+original.hash = "soop_direct";
 
 globalThis.__soopDirectHls = () => {
   delete globalThis.__soopDirectHls;
