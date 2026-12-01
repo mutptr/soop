@@ -91,12 +91,11 @@ async fn main() -> Result<()> {
         .layer(cors)
         .with_state(state);
     let listener = TcpListener::bind(LISTEN_ADDR).await?;
-    tracing::info!(address = %listener.local_addr()?, "SOOP direct HLS patch server ready");
+    tracing::info!(address = %listener.local_addr()?, "direct HLS patch server ready");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-// Android 앱 8.36.2의 비로그인 API 요청과 같은 헤더(cqr·wpl·jun). device_id는 프로세스마다 새로 생성.
 fn mobile_app() -> Result<App> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)?;
@@ -134,7 +133,7 @@ fn mobile_app() -> Result<App> {
 async fn loader(headers: HeaderMap) -> Result<Response, AppError> {
     let host: Authority = headers
         .get(header::HOST)
-        .context("Missing Host header")?
+        .context("missing host header")?
         .to_str()?
         .parse()?;
     let scheme = if headers
@@ -187,7 +186,7 @@ async fn watch(
             bjid = request.bjid,
             bno = request.bno,
             result = response.result,
-            "Anonymous mobile playback unavailable"
+            "anonymous mobile playback unavailable"
         );
         return Ok((
             StatusCode::FORBIDDEN,
@@ -195,9 +194,9 @@ async fn watch(
         )
             .into_response());
     }
-    let playback = response.data.context("Mobile playback data missing")?;
+    let playback = response.data.context("mobile playback data missing")?;
     if playback.broad_no != request.bno || playback.bj_id != request.bjid {
-        return Err(anyhow::anyhow!("Mobile playback broadcast mismatch").into());
+        return Err(anyhow::anyhow!("mobile playback broadcast mismatch").into());
     }
     if playback.is_adult || playback.subscription_only != 0 || playback.ppv_id != 0 {
         return Ok((
@@ -211,7 +210,7 @@ async fn watch(
         .get("auto")
         .is_some_and(|token| !token.is_empty())
     {
-        return Err(anyhow::anyhow!("Mobile HLS auto credential missing").into());
+        return Err(anyhow::anyhow!("mobile HLS auto credential missing").into());
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(playback)).into_response())
 }
@@ -259,7 +258,7 @@ struct AppError(anyhow::Error);
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        tracing::error!(error = ?self.0, "SOOP upstream or player contract failure");
+        tracing::error!(error = ?self.0, "upstream or player contract failure");
         (
             StatusCode::BAD_GATEWAY,
             "SOOP upstream or player contract failure",
