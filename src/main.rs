@@ -22,7 +22,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const LISTEN_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3000);
 const MOBILE_API: &str = "https://api.m.sooplive.com/broad/a/watch";
-const APP_VERSION: &str = "8.36.2";
+const APP_VERSION: &str = "8.37.1";
 const RUNTIME: &str = include_str!("runtime.js");
 
 #[derive(Clone)]
