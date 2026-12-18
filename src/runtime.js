@@ -25,11 +25,12 @@ function install() {
     {},
     (require) => {
       const state = require(4683).A;
-      const StreamConnector = require(7437).A;
+      const StreamConnector = require(5269).A;
       if (
         typeof state.getIsSdkHls !== "function" ||
         typeof state.shouldTryToConnectAgentFirst !== "function" ||
         typeof state.WARNING_shouldConnectToAgentForHighQuality !== "function" ||
+        typeof state.isPlaybackApiBroad !== "function" ||
         typeof StreamConnector.prototype.loadStreamUrl !== "function"
       ) {
         throw new Error("Unsupported SOOP player contract");
@@ -39,6 +40,9 @@ function install() {
       state.WARNING_shouldConnectToAgentForHighQuality = () => false;
       state.shouldTryToConnectAgentFirst = () => false;
       state.isQualityConnectToAgent = () => false;
+      // 방송 입장 시 PC Playback API(resolvePlayback)·로그인 변경 시 서명 쿠키 갱신 요청 생략
+      state.isPlaybackApiBroad = () => false;
+      state.bUsePlaybackApi = false;
 
       StreamConnector.prototype.loadStreamUrl = async function () {
         const bjid = state.szBjId;

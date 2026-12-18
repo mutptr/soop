@@ -37,7 +37,7 @@ Redirector에서 `LivePlayer.js` 요청만 패치 서버로 보낸다.
 
 ## 동작
 
-1. 로더가 원본 `LivePlayer.js`를 실행한 뒤 로컬 Agent 진입과 P2P HLS SDK 선택을 비활성화한다.
+1. 로더가 원본 `LivePlayer.js`를 실행한 뒤 로컬 Agent 진입, P2P HLS SDK 선택, CMAF LLH Playback API를 비활성화한다.
 2. 방송을 열 때 `POST /api/watch`로 방송 ID·번호를 전달한다.
 3. 서버가 Android 앱 User-Agent로 모바일 시청 API를 호출해 CDN 종류와 화질별 HLS 인증키를 반환한다. 인증 응답은 캐시하지 않는다.
 4. 브라우저가 스트림 매니저에서 모바일 CDN URL을 배정받고 직접 HLS를 재생한다.
