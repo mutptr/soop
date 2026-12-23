@@ -12,24 +12,22 @@ PC SOOP 플레이어를 모바일 앱 CDN의 HLS로 재생하는 패치 서버.
 cargo run --release
 ```
 
-`0.0.0.0:3000`으로 수신한다. 하나의 서버를 여러 클라이언트가 함께 사용할 수 있으며, 각 클라이언트에는 Redirector만 설정하면 된다.
+`0.0.0.0:3000`으로 수신한다. 하나의 서버를 여러 클라이언트가 함께 사용할 수 있으며, 각 클라이언트에는 Header Editor만 설정하면 된다.
 
 HTTPS 리버스 프록시를 사용할 때는 `X-Forwarded-Proto`에 원래 요청의 스킴을 전달해야 한다. 이 헤더는 신뢰할 수 있는 프록시에서만 설정하도록 한다.
 
-Redirector에서 `LivePlayer.js` 요청만 패치 서버로 보낸다.
+Header Editor에서 `LivePlayer.js` 요청만 패치 서버로 보낸다. **관리** → **내보내기 및 가져오기** → **가져오기**에서 [`HeaderEditor.json`](HeaderEditor.json)을 선택하고 **저장**을 누르거나, 다음 규칙을 직접 만든다.
 
 | 설정 | 값 |
 |---|---|
-| Description | `SOOP direct HLS` |
-| Example URL | `https://static.sooplive.com/build/liveplayer-core/dist/LivePlayer.js?_=202610201100` |
-| Pattern type | Regular Expression |
-| Include pattern | `^https://static\.sooplive\.(?:com|co\.kr)/build/liveplayer-core/dist/LivePlayer\.js(\?.*)?$` |
-| Exclude pattern | `#soop_direct$` |
-| Redirect to | `https://patch.example.com/LivePlayer.js$1` |
-| Process matches | No Processing |
-| Show advanced options → Applies to | Script만 선택 |
+| 이름 | `soop` |
+| 규칙 유형 | 요청 리디렉션 |
+| 일치 유형 | 정규 표현식 |
+| 일치 규칙 | `^https://static\.sooplive\.(?:com\|co\.kr)/build/liveplayer-core/dist/LivePlayer\.js(\?[^#]*)?$` |
+| 리소스 유형 | 스크립트만 선택 |
+| 리디렉션 대상 | `https://patch.example.com/LivePlayer.js$1` |
 
-`patch.example.com`은 실제 패치 서버 주소로 바꾼다. `$1`은 버전 쿼리 문자열을 유지한다. Exclude pattern은 로더가 불러오는 원본 `LivePlayer.js`가 다시 리다이렉트되지 않게 한다. 기존 SOOP/아프리카 플레이어 리다이렉트 규칙은 꺼서 중복 적용을 피하고, 저장 후 SOOP 방송 페이지를 강력 새로고침한다.
+`patch.example.com`은 실제 패치 서버 주소로 바꾼다. `$1`은 버전 쿼리 문자열을 유지한다. 정규식은 프래그먼트가 붙은 URL과 일치하지 않으므로 로더가 불러오는 원본 `LivePlayer.js#soop_direct`는 다시 리다이렉트되지 않는다. 기존 SOOP/아프리카 플레이어 리다이렉트 규칙은 꺼서 중복 적용을 피하고, 저장 후 SOOP 방송 페이지를 강력 새로고침한다.
 
 로더는 `document.write`로 원본 `LivePlayer.js`(`#soop_direct` 추가)와 패치 코드를 차례로 실행한다. 프래그먼트는 HTTP 요청에 포함되지 않으므로 SOOP에는 원래 URL 그대로 요청된다. 원본과 webpack 추가 JS는 SOOP CDN에서 직접 받는다.
 

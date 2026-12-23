@@ -1,0 +1,20 @@
+{
+  "request": [
+    {
+      "enable": true,
+      "name": "soop",
+      "ruleType": "redirect",
+      "isFunction": false,
+      "code": "",
+      "group": "soop",
+      "to": "https://soop.cinderace.cc/LivePlayer.js$1",
+      "condition": {
+        "regex": "^https://static\\.sooplive\\.(?:com|co\\.kr)/build/liveplayer-core/dist/LivePlayer\\.js(\\?[^#]*)?$",
+        "resourceTypes": ["script"]
+      }
+    }
+  ],
+  "sendHeader": [],
+  "receiveHeader": [],
+  "receiveBody": []
+}
